@@ -128,6 +128,8 @@ jobs:
       - name: Configure CMake
         shell: pwsh
         run: |
+          # Use the clang-cl bundled with Visual Studio: it matches the MSVC STL version.
+          # The standalone LLVM on the runner can be older than the STL requires (STL1000).
           $clang = Join-Path $env:VCINSTALLDIR "Tools\Llvm\x64\bin\clang-cl.exe"
           if (-not (Test-Path $clang)) {
             Write-Error "Visual Studio's clang-cl not found at $clang"
