@@ -36,6 +36,8 @@ QString VersionTypeName(VersionManager::VersionType type) {
         return QCoreApplication::translate("SetupWizardVersionPage", "Release");
     case VersionManager::VersionType::Nightly:
         return QCoreApplication::translate("SetupWizardVersionPage", "Pre-release");
+    case VersionManager::VersionType::Canary:
+        return QCoreApplication::translate("SetupWizardVersionPage", "Canary");
     case VersionManager::VersionType::Custom:
         return QCoreApplication::translate("SetupWizardVersionPage", "Local");
     }

@@ -25,6 +25,7 @@ public:
     ~VersionDialog();
     void onItemChanged(QTreeWidgetItem* item, int column);
     void checkUpdatePre(const bool showMessage);
+    void checkUpdateCanary(const bool showMessage);
     void DownloadListVersion();
     void InstallSelectedVersion();
 
@@ -32,6 +33,8 @@ private Q_SLOTS:
     void HandleResize(QResizeEvent* event);
 
 private:
+    enum class UpdateChannel { PreRelease, Canary };
+
     Ui::VersionDialog* ui;
     std::shared_ptr<GUISettings> m_gui_settings;
     QNetworkAccessManager* networkManager;
@@ -40,11 +43,15 @@ private:
     QStringList LoadDownloadCache();
     void PopulateDownloadTree();
     void showPreReleaseUpdateDialog(const QString& localHash, const QString& latestHash,
-                                    const QString& latestTag);
+                                    const QString& latestTag,
+                                    UpdateChannel channel = UpdateChannel::PreRelease,
+                                    const QString& releaseNotes = {});
     void requestChangelog(const QString& localHash, const QString& latestHash,
                           const QString& latestTag, QTextBrowser* outputView);
-    void installPreReleaseByTag(const QString& tagName);
-    void showDownloadDialog(const QString& tagName, const QString& downloadUrl);
+    void installPreReleaseByTag(const QString& tagName,
+                                UpdateChannel channel = UpdateChannel::PreRelease);
+    void showDownloadDialog(const QString& tagName, const QString& downloadUrl,
+                            UpdateChannel channel = UpdateChannel::PreRelease);
     void AddCustomExecutable(const QString& exePath);
     Downloader* m_downloader = nullptr;
 

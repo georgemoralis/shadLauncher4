@@ -136,6 +136,7 @@ bool MainWindow::init() {
     if (m_gui_settings->GetValue(GUI::version_manager_checkOnStartup).toBool()) {
         auto versionDialog = new VersionDialog(m_gui_settings, this);
         versionDialog->checkUpdatePre(false);
+        versionDialog->checkUpdateCanary(false);
     }
 
     // Check Update Gui
@@ -469,12 +470,14 @@ void MainWindow::LoadVersionComboBox() {
             switch (type) {
             case 1:
                 return 0; // Pre-release
+            case 3:
+                return 1; // Canary
             case 0:
-                return 1; // Release
+                return 2; // Release
             case 2:
-                return 2; // Local
+                return 3; // Local
             default:
-                return 3;
+                return 4;
             }
         };
 

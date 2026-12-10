@@ -32,6 +32,39 @@
 #include "ui_version_dialog.h"
 #include "version_dialog.h"
 
+namespace {
+const QString kPreReleaseLabel = QStringLiteral("Pre-release (Nightly)");
+const QString kCanaryLabel = QStringLiteral("Canary");
+const QString kCanaryFolder = QStringLiteral("Canary");
+const QString kCanaryReleasesApi =
+    QStringLiteral("https://api.github.com/repos/shadps4-emu/shadPS4-canary/releases");
+
+// Canary builds are published to shadPS4-canary as pre-releases tagged "canary-<N>".
+bool IsCanaryTag(const QString& tag) {
+    return tag.startsWith(QStringLiteral("canary-"), Qt::CaseInsensitive);
+}
+
+// Newest published canary release from the /releases array (GitHub lists newest first).
+QJsonObject FindLatestCanaryRelease(const QJsonArray& releases) {
+    for (const QJsonValue& val : releases) {
+        QJsonObject obj = val.toObject();
+        if (!obj["draft"].toBool() && IsCanaryTag(obj["tag_name"].toString())) {
+            return obj;
+        }
+    }
+    return {};
+}
+
+// Only one canary is kept installed, like the nightly.
+void RemoveInstalledCanary() {
+    for (const auto& v : VersionManager::GetVersionList({})) {
+        if (v.type == VersionManager::VersionType::Canary) {
+            VersionManager::RemoveVersion(v.name);
+        }
+    }
+}
+} // namespace
+
 VersionDialog::VersionDialog(std::shared_ptr<GUISettings> gui_settings, QWidget* parent)
     : QDialog(parent), ui(new Ui::VersionDialog), m_gui_settings(std::move(gui_settings)) {
     ui->setupUi(this);
@@ -203,6 +236,8 @@ VersionDialog::VersionDialog(std::shared_ptr<GUISettings> gui_settings, QWidget*
             &VersionDialog::onItemChanged);
 
     connect(ui->updatePreButton, &QPushButton::clicked, this, [this]() { checkUpdatePre(true); });
+    connect(ui->updateCanaryButton, &QPushButton::clicked, this,
+            [this]() { checkUpdateCanary(true); });
 };
 
 VersionDialog::~VersionDialog() {
@@ -626,7 +661,9 @@ tr("First you need to choose a location to save the versions in\n'Path to save v
 #elif defined(Q_OS_MACOS)
             platform = "macos-sdl";
 #endif
-            if (versionName.contains("Pre-release", Qt::CaseInsensitive)) {
+            if (versionName == kCanaryLabel) {
+                apiUrl = kCanaryReleasesApi;
+            } else if (versionName.contains("Pre-release", Qt::CaseInsensitive)) {
                 apiUrl = "https://api.github.com/repos/shadps4-emu/shadPS4/releases";
             } else {
                 apiUrl =
@@ -657,7 +694,15 @@ tr("First you need to choose a location to save the versions in\n'Path to save v
                 QJsonObject release;
                 QJsonArray assets;
 
-                if (versionName.contains("Pre-release", Qt::CaseInsensitive)) {
+                if (versionName == kCanaryLabel) {
+                    release = FindLatestCanaryRelease(doc.array());
+                    if (release.isEmpty()) {
+                        QMessageBox::warning(this, tr("Error"), tr("No canary builds found."));
+                        reply->deleteLater();
+                        return;
+                    }
+                    assets = release["assets"].toArray();
+                } else if (versionName.contains("Pre-release", Qt::CaseInsensitive)) {
                     for (const auto& val : doc.array()) {
                         QJsonObject obj = val.toObject();
                         if (obj["prerelease"].toBool()) {
@@ -719,12 +764,20 @@ tr("First you need to choose a location to save the versions in\n'Path to save v
                             normalizedVersionName = "v" + normalizedVersionName;
                         }
 
-                        QString folderName =
-                            versionName.contains("Pre-release", Qt::CaseInsensitive)
-                                ? "Pre-release"
-                                : normalizedVersionName;
+                        QString folderName;
+                        if (versionName == kCanaryLabel) {
+                            folderName = kCanaryFolder;
+                        } else if (versionName.contains("Pre-release", Qt::CaseInsensitive)) {
+                            folderName = "Pre-release";
+                        } else {
+                            folderName = normalizedVersionName;
+                        }
 
                         QString destFolder = QDir(userPath).filePath(folderName);
+                        if (versionName == kCanaryLabel && QDir(destFolder).exists()) {
+                            // Replace the previous canary build instead of mixing files
+                            QDir(destFolder).removeRecursively();
+                        }
 
                         // extract ZIP to version folder
                         try {
@@ -778,9 +831,13 @@ tr("First you need to choose a location to save the versions in\n'Path to save v
 #endif
 
                         // Register the version
-                        bool is_release = !versionName.contains("Pre-release");
+                        const bool is_canary = versionName == kCanaryLabel;
+                        bool is_release = !is_canary && !versionName.contains("Pre-release");
                         QString code_name;
-                        if (is_release) {
+                        if (is_canary) {
+                            // e.g. "canary-30", compared against new tags on update
+                            code_name = release["tag_name"].toString();
+                        } else if (is_release) {
                             QString rn = release["name"].toString();
                             int idx = rn.indexOf(" - codename ");
                             if (idx != -1)
@@ -792,8 +849,9 @@ tr("First you need to choose a location to save the versions in\n'Path to save v
                         }
 
                         VersionManager::Version v{
-                            .name =
-                                is_release ? versionName.toStdString() : "Pre-release (Nightly)",
+                            .name = is_release  ? versionName.toStdString()
+                                    : is_canary ? kCanaryLabel.toStdString()
+                                                : kPreReleaseLabel.toStdString(),
                             .path = Common::FS::PathFromQString(versionExePath).generic_string(),
                             .date =
                                 QLocale::system()
@@ -803,10 +861,13 @@ tr("First you need to choose a location to save the versions in\n'Path to save v
                                               QLocale::ShortFormat)
                                     .toStdString(),
                             .codename = code_name.toStdString(),
-                            .type = is_release ? VersionManager::VersionType::Release
-                                               : VersionManager::VersionType::Nightly};
+                            .type = is_canary    ? VersionManager::VersionType::Canary
+                                    : is_release ? VersionManager::VersionType::Release
+                                                 : VersionManager::VersionType::Nightly};
 
-                        if (!is_release) {
+                        if (is_canary) {
+                            RemoveInstalledCanary();
+                        } else if (!is_release) {
                             for (const auto& iv : VersionManager::GetVersionList({})) {
                                 if (iv.type == VersionManager::VersionType::Nightly)
                                     VersionManager::RemoveVersion(iv.name);
@@ -840,12 +901,14 @@ void VersionDialog::LoadInstalledList() {
             switch (type) {
             case 1: // Pre-release
                 return 0;
-            case 0: // Release
+            case 3: // Canary
                 return 1;
-            case 2: // Local
+            case 0: // Release
                 return 2;
-            default:
+            case 2: // Local
                 return 3;
+            default:
+                return 4;
             }
         };
 
@@ -965,6 +1028,9 @@ void VersionDialog::PopulateDownloadTree() {
     for (const QJsonValue& value : tags) {
         QString tagName = value.toObject()["name"].toString();
 
+        if (tagName.isEmpty() || IsCanaryTag(tagName)) {
+            continue;
+        }
         if (tagName.startsWith("Pre-release", Qt::CaseInsensitive)) {
             if (!foundPreRelease) {
                 preReleaseItem = new QTreeWidgetItem();
@@ -988,6 +1054,12 @@ void VersionDialog::PopulateDownloadTree() {
 
     if (preReleaseItem)
         ui->downloadTreeWidget->addTopLevelItem(preReleaseItem);
+
+    // Canary builds come from a separate repository, so it is always listed
+    QTreeWidgetItem* canaryItem = new QTreeWidgetItem();
+    canaryItem->setText(0, kCanaryLabel);
+    ui->downloadTreeWidget->addTopLevelItem(canaryItem);
+
     for (QTreeWidgetItem* item : otherItems)
         ui->downloadTreeWidget->addTopLevelItem(item);
 
@@ -1092,8 +1164,91 @@ void VersionDialog::checkUpdatePre(const bool showMessage) {
     });
 }
 
+void VersionDialog::checkUpdateCanary(const bool showMessage) {
+    QString versionPath = m_gui_settings->GetValue(GUI::version_manager_versionPath).toString();
+    if (versionPath.isEmpty() || !QDir(versionPath).exists()) {
+        return;
+    }
+
+    QString localTag;
+    for (const auto& v : VersionManager::GetVersionList({})) {
+        if (v.type == VersionManager::VersionType::Canary) {
+            localTag = QString::fromStdString(v.codename);
+            break;
+        }
+    }
+
+    if (localTag.isEmpty()) {
+        // Nothing installed yet: offer to download it when asked from the button,
+        // but stay quiet on the startup check (canary is opt-in).
+        if (!showMessage) {
+            return;
+        }
+        auto* tree = ui->downloadTreeWidget;
+        for (int i = 0; i < tree->topLevelItemCount(); ++i) {
+            QTreeWidgetItem* item = tree->topLevelItem(i);
+            if (item && item->text(0) == kCanaryLabel) {
+                tree->setCurrentItem(item);
+                tree->scrollToItem(item);
+                tree->setFocus();
+                emit tree->itemClicked(item, 0);
+                break;
+            }
+        }
+        return;
+    }
+
+    QNetworkAccessManager* manager = new QNetworkAccessManager(this);
+    QNetworkRequest request{QUrl(kCanaryReleasesApi)};
+    QNetworkReply* reply = manager->get(request);
+
+    connect(reply, &QNetworkReply::finished, this, [this, reply, localTag, showMessage]() {
+        if (reply->error() != QNetworkReply::NoError) {
+            if (showMessage) {
+                QMessageBox::warning(this, tr("Error"), reply->errorString());
+            }
+            reply->deleteLater();
+            return;
+        }
+
+        QJsonDocument doc = QJsonDocument::fromJson(reply->readAll());
+        if (!doc.isArray()) {
+            if (showMessage) {
+                QMessageBox::warning(this, tr("Error"),
+                                     tr("The GitHub API response is not a valid JSON array."));
+            }
+            reply->deleteLater();
+            return;
+        }
+
+        QJsonObject latest = FindLatestCanaryRelease(doc.array());
+        QString latestTag = latest["tag_name"].toString();
+        if (latestTag.isEmpty()) {
+            if (showMessage) {
+                QMessageBox::warning(this, tr("Error"), tr("No canary builds found."));
+            }
+            reply->deleteLater();
+            return;
+        }
+
+        if (latestTag.compare(localTag, Qt::CaseInsensitive) == 0) {
+            if (showMessage) {
+                QMessageBox::information(this, tr("Auto Updater - Emulator"),
+                                         tr("You already have the latest canary version."));
+            }
+        } else {
+            showPreReleaseUpdateDialog(localTag, latestTag, latestTag, UpdateChannel::Canary,
+                                       latest["body"].toString());
+        }
+
+        reply->deleteLater();
+    });
+}
+
 void VersionDialog::showPreReleaseUpdateDialog(const QString& localHash, const QString& latestHash,
-                                               const QString& latestTag) {
+                                               const QString& latestTag, UpdateChannel channel,
+                                               const QString& releaseNotes) {
+    const bool isCanary = channel == UpdateChannel::Canary;
     if (localHash == "") {
         return;
     }
@@ -1109,7 +1264,10 @@ void VersionDialog::showPreReleaseUpdateDialog(const QString& localHash, const Q
     imageLabel->setScaledContents(true);
     imageLabel->setFixedSize(50, 50);
 
-    QLabel* titleLabel = new QLabel("<h2>" + tr("Update Available (Emulator)") + "</h2>", &dialog);
+    QLabel* titleLabel = new QLabel(
+        "<h2>" + (isCanary ? tr("Update Available (Canary)") : tr("Update Available (Emulator)")) +
+            "</h2>",
+        &dialog);
 
     headerLayout->addWidget(imageLabel);
     headerLayout->addWidget(titleLabel);
@@ -1121,8 +1279,8 @@ void VersionDialog::showPreReleaseUpdateDialog(const QString& localHash, const Q
                                 "<tr><td><b>%1:</b></td><td>%2</td></tr>"
                                 "<tr><td><b>%3:</b></td><td>%4</td></tr>"
                                 "</table>")
-                            .arg(tr("Current Version"), localHash.left(7), tr("Latest Version"),
-                                 latestHash.left(7));
+                            .arg(tr("Current Version"), isCanary ? localHash : localHash.left(7),
+                                 tr("Latest Version"), isCanary ? latestHash : latestHash.left(7));
     QLabel* infoLabel = new QLabel(labelText, &dialog);
     mainLayout->addWidget(infoLabel);
 
@@ -1150,15 +1308,28 @@ void VersionDialog::showPreReleaseUpdateDialog(const QString& localHash, const Q
 
     connect(btnCancel, &QPushButton::clicked, &dialog, &QDialog::reject);
 
-    connect(btnUpdate, &QPushButton::clicked, this, [this, &dialog, latestTag]() {
-        installPreReleaseByTag(latestTag);
+    connect(btnUpdate, &QPushButton::clicked, this, [this, &dialog, latestTag, channel]() {
+        installPreReleaseByTag(latestTag, channel);
         dialog.accept();
     });
 
+    // Canary tags carry no commit hash (and canary history is rebuilt on every build),
+    // so its changelog is the release notes: the list of PRs merged into that build.
+    auto showChangelog = [this, isCanary, releaseNotes, changelogView, localHash, latestHash,
+                          latestTag]() {
+        if (isCanary) {
+            changelogView->setOpenExternalLinks(true);
+            changelogView->setMarkdown(releaseNotes.isEmpty() ? tr("No release notes.")
+                                                              : releaseNotes);
+        } else {
+            requestChangelog(localHash, latestHash, latestTag, changelogView);
+        }
+    };
+
     connect(toggleButton, &QPushButton::clicked, this,
-            [this, changelogView, toggleButton, &dialog, localHash, latestHash, latestTag]() {
+            [changelogView, toggleButton, &dialog, showChangelog]() {
                 if (!changelogView->isVisible()) {
-                    requestChangelog(localHash, latestHash, latestTag, changelogView);
+                    showChangelog();
                     changelogView->setVisible(true);
                     toggleButton->setText(tr("Hide Changelog"));
                     dialog.adjustSize();
@@ -1169,7 +1340,7 @@ void VersionDialog::showPreReleaseUpdateDialog(const QString& localHash, const Q
                 }
             });
     if (m_gui_settings->GetValue(GUI::version_manager_showChangeLog).toBool()) {
-        requestChangelog(localHash, latestHash, latestTag, changelogView);
+        showChangelog();
         changelogView->setVisible(true);
         toggleButton->setText(tr("Hide Changelog"));
         dialog.adjustSize();
@@ -1239,15 +1410,17 @@ void VersionDialog::requestChangelog(const QString& localHash, const QString& la
         });
 }
 
-void VersionDialog::installPreReleaseByTag(const QString& tagName) {
+void VersionDialog::installPreReleaseByTag(const QString& tagName, UpdateChannel channel) {
+    const QString repo = channel == UpdateChannel::Canary ? QStringLiteral("shadPS4-canary")
+                                                          : QStringLiteral("shadPS4");
     QString apiUrl =
-        QString("https://api.github.com/repos/shadps4-emu/shadPS4/releases/tags/%1").arg(tagName);
+        QString("https://api.github.com/repos/shadps4-emu/%1/releases/tags/%2").arg(repo, tagName);
 
     QNetworkAccessManager* mgr = new QNetworkAccessManager(this);
     QNetworkRequest req(apiUrl);
     QNetworkReply* reply = mgr->get(req);
 
-    connect(reply, &QNetworkReply::finished, this, [this, reply, tagName]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, tagName, channel]() {
         if (reply->error() != QNetworkReply::NoError) {
             QMessageBox::warning(this, tr("Error"), reply->errorString());
             reply->deleteLater();
@@ -1281,20 +1454,27 @@ void VersionDialog::installPreReleaseByTag(const QString& tagName) {
             reply->deleteLater();
             return;
         }
-        showDownloadDialog(tagName, downloadUrl);
+        showDownloadDialog(tagName, downloadUrl, channel);
 
         reply->deleteLater();
     });
 }
 
-void VersionDialog::showDownloadDialog(const QString& tagName, const QString& downloadUrl) {
+void VersionDialog::showDownloadDialog(const QString& tagName, const QString& downloadUrl,
+                                       UpdateChannel channel) {
+    const bool isCanary = channel == UpdateChannel::Canary;
+    // Separate temp file names so a nightly and a canary download can't clash.
+    const QString filePrefix = isCanary ? QStringLiteral("canary") : QStringLiteral("pre_release");
+
     QString userPath = m_gui_settings->GetValue(GUI::version_manager_versionPath).toString();
-    QString zipPath = QDir(userPath).filePath("temp_pre_release_download.zip");
+    QString zipPath = QDir(userPath).filePath(QString("temp_%1_download.zip").arg(filePrefix));
 
     disconnect(m_downloader, nullptr, this, nullptr);
 
     m_downloader->DownloadJSONWithCache(downloadUrl.toStdString(), zipPath, true,
-                                        tr("Downloading Pre-release (Nightly)"), 0);
+                                        isCanary ? tr("Downloading %1").arg(kCanaryLabel)
+                                                 : tr("Downloading Pre-release (Nightly)"),
+                                        0);
 
     connect(m_downloader, &Downloader::SignalDownloadError, this, [this](const QString& err) {
         QMessageBox::warning(this, tr("Error"),
@@ -1303,9 +1483,10 @@ void VersionDialog::showDownloadDialog(const QString& tagName, const QString& do
 
     connect(
         m_downloader, &Downloader::SignalDownloadFinished, this,
-        [this, userPath, zipPath, tagName]() {
-            QString destFolder = QDir(userPath).filePath("Pre-release");
-            
+        [this, userPath, zipPath, tagName, isCanary]() {
+            const QString folderName = isCanary ? kCanaryFolder : QStringLiteral("Pre-release");
+            QString destFolder = QDir(userPath).filePath(folderName);
+
             // Remove existing folder if it exists to ensure clean install
             if (QDir(destFolder).exists()) {
                 QDir(destFolder).removeRecursively();
@@ -1357,7 +1538,7 @@ void VersionDialog::showDownloadDialog(const QString& tagName, const QString& do
 
             if (versionExePath.isEmpty()) {
                 // Fallback to using GetVersionExecutablePath
-                versionExePath = m_gui_settings->GetVersionExecutablePath("Pre-release");
+                versionExePath = m_gui_settings->GetVersionExecutablePath(folderName);
             }
 
             if (versionExePath.isEmpty() || !QFile::exists(versionExePath)) {
@@ -1373,21 +1554,30 @@ void VersionDialog::showDownloadDialog(const QString& tagName, const QString& do
                                 QFile::ExeOther);
 #endif
 
-            QRegularExpression re("-([a-fA-F0-9]{7,})$");
-            QRegularExpressionMatch match = re.match(tagName);
-            QString codename = match.hasMatch() ? match.captured(1) : "unknown";
+            QString codename;
+            if (isCanary) {
+                codename = tagName;
+            } else {
+                QRegularExpression re("-([a-fA-F0-9]{7,})$");
+                QRegularExpressionMatch match = re.match(tagName);
+                codename = match.hasMatch() ? match.captured(1) : "unknown";
+            }
 
             VersionManager::Version new_version{
-                .name = "Pre-release (Nightly)",
+                .name = (isCanary ? kCanaryLabel : kPreReleaseLabel).toStdString(),
                 .path = versionExePath.toStdString(),
                 .date = QLocale::system()
                             .toString(QDate::currentDate(), QLocale::ShortFormat)
                             .toStdString(),
                 .codename = codename.toStdString(),
-                .type = VersionManager::VersionType::Nightly,
+                .type = isCanary ? VersionManager::VersionType::Canary
+                                 : VersionManager::VersionType::Nightly,
             };
 
-            // Update or add the pre-release version
+            // Update or add the pre-release / canary version
+            if (isCanary) {
+                RemoveInstalledCanary();
+            }
             VersionManager::AddNewVersion(new_version);
 
             // Select the executable in the installed version folder
@@ -1396,7 +1586,9 @@ void VersionDialog::showDownloadDialog(const QString& tagName, const QString& do
             LoadInstalledList();
             QMessageBox::information(
                 this, tr("Success"),
-                tr("Pre-release (Nightly) downloaded and selected.\nSaved to: %1")
-                    .arg(destFolder));
+                (isCanary ? tr("Canary (%1) downloaded and selected.\nSaved to: %2")
+                                .arg(tagName, destFolder)
+                          : tr("Pre-release (Nightly) downloaded and selected.\nSaved to: %1")
+                                .arg(destFolder)));
         });
 }
